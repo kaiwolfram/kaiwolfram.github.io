@@ -2,7 +2,7 @@ import type { Filter } from 'nostr-tools/filter'
 import type { NostrEvent } from 'nostr-tools/pure'
 import { addressIdentifier, distinctEvents, newestFirst } from './events.ts'
 import type { RelayEvent } from './events.ts'
-import { relayStatus } from './relays.ts'
+import { RelayFailure, relayStatus } from './relays.ts'
 import type { OnEvent, StoredBatch } from './relays.ts'
 
 export const firstPageSize = 5
@@ -58,9 +58,9 @@ export async function loadPage(
   }
 
   const batches = await read(pageFilter, undefined, onEvent)
-  partial = relayStatus(batches).partial
   relayOrder = batches.map(({ relay }) => relay)
   for (const { relay, events } of batches) events.forEach((event) => collect(event, relay))
+  partial = relayStatus(batches, candidates.length > 0).partial
 
   for (;;) {
     const lookahead = candidates[size]?.event
@@ -96,13 +96,14 @@ export async function loadPage(
       const limit = Math.min(previousLimit * 2, 4096)
       const [expanded] = await read({ ...pageFilter, limit }, [relay], onEvent)
       expanded?.events.forEach((event) => collect(event, relay))
-      if (!expanded?.complete) throw new Error('Relay window could not be completed')
+      if (!expanded?.complete) throw new RelayFailure('Relay window could not be completed')
       batch.events = expanded.events
       limits.set(relay, limit)
     }))
     const failure = expansions.find((result) => result.status === 'rejected')
     if (failure) {
-      onProgress?.(visibleItems(), true)
+      partial ||= expansions.some((result) => result.status === 'rejected' && result.reason instanceof RelayFailure)
+      onProgress?.(visibleItems(), partial)
       throw failure.reason
     }
   }

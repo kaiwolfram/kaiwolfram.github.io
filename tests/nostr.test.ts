@@ -8,7 +8,7 @@ import type { NostrEvent } from 'nostr-tools/pure'
 import { kinds } from '../src/config.ts'
 import { activityRow, appRow, newestFirst, profile, repositoryRow, writeRelays } from '../src/events.ts'
 import { loadPage } from '../src/pagination.ts'
-import { mergedEvents, readRelay, readStored, relayStatus } from '../src/relays.ts'
+import { mergedEvents, readRelay, readStored, RelayFailure, relayStatus } from '../src/relays.ts'
 import type { OnEvent, RelayRoute } from '../src/relays.ts'
 
 const secret = generateSecretKey()
@@ -99,7 +99,9 @@ test('uses surviving relays and leaves the cursor reusable after a failed page',
   assert(page.cursor)
   const cursor = page.cursor
   const before = [...cursor.addresses]
-  await assert.rejects(loadPage(reader({ [relayA]: null }), appFilter, cursor), /No relays/)
+  await assert.rejects(loadPage(reader({ [relayA]: null }), appFilter, cursor), {
+    name: 'RelayFailure', message: /No relays/,
+  })
   const failExpansion = async (filter: Filter, relays: string[] | undefined, onEvent: OnEvent) => {
     const batches = await read(filter, relays, onEvent)
     return relays ? batches.map((batch) => ({ ...batch, complete: false })) : batches
@@ -107,11 +109,29 @@ test('uses surviving relays and leaves the cursor reusable after a failed page',
   const progress: Array<{ ids: string[]; partial: boolean }> = []
   await assert.rejects(loadPage(failExpansion, appFilter, cursor, (items, partial) => {
     progress.push({ ids: items.map(({ event }) => event.id), partial })
-  }), /window could not be completed/)
+  }), { name: 'RelayFailure', message: /window could not be completed/ })
   assert.deepEqual(progress.at(-1), { ids: events.slice(5, 15).map(({ id }) => id), partial: true })
   assert.deepEqual([...cursor.addresses], before)
   const retry = await loadPage(read, appFilter, cursor)
   assert.deepEqual(retry.items.map(({ event }) => event.id), events.slice(5, 15).map(({ id }) => id))
+})
+
+test('failed relays with unusable events still leave an empty page retryable', async () => {
+  const event = signed(kinds.app, 1, [])
+  const read = async () => [{ relay: relayA, events: [event], complete: false }]
+  await assert.rejects(loadPage(read, appFilter), RelayFailure)
+})
+
+test('a non-relay pagination error preserves progress without marking relay failure', async () => {
+  const versions = Array.from({ length: 6 }, (_, index) => app(0, 100 - index))
+  const read = reader({ [relayA]: versions })
+  const failure = new Error('Unexpected load error')
+  const progress: Array<{ count: number; partial: boolean }> = []
+  await assert.rejects(loadPage(
+    (filter, relays, onEvent) => relays ? Promise.reject(failure) : read(filter, relays, onEvent),
+    appFilter, undefined, (items, partial) => progress.push({ count: items.length, partial }),
+  ), failure)
+  assert.deepEqual(progress.at(-1), { count: 1, partial: false })
 })
 
 test('selects the newest event, merges hints, and reads only profile tags', () => {
@@ -216,7 +236,7 @@ test('the WebSocket reader accepts only matching, verified events and closes eac
     assert.deepEqual(fallback.map(({ events }) => events.length), [0, 1])
     const timeout = await readRelay('wss://slow.example', filter, 5)
     assert.deepEqual(timeout, { relay: 'wss://slow.example', complete: false, events: [] })
-    assert.throws(() => relayStatus([timeout]), /No relays/)
+    assert.throws(() => relayStatus([timeout], false), RelayFailure)
   } finally {
     globalThis.WebSocket = original
   }

@@ -55,7 +55,8 @@ export function createClient() {
           onProfile?.(profile(latest))
         }
       })
-      return { identity: profile(latest), ...relayStatus(batches) }
+      const hasEvent = latest !== undefined
+      return { identity: profile(latest), hasEvent, ...relayStatus(batches, hasEvent) }
     },
     apps: (cursor?: Cursor, onProgress?: PageProgress) => page(kinds.app, zapstore, cursor, onProgress),
     repositories: (cursor?: Cursor, onProgress?: PageProgress) =>
@@ -72,9 +73,8 @@ export function createClient() {
           groups.set(kind, distinctEvents([...previous, { event, relays: [relay] }]).slice(0, 6))
           onItems?.(visibleItems())
         }, initialRelays)
-        const status = relayStatus(batches)
         groups.set(kind, mergedEvents(batches).slice(0, 6))
-        return status
+        return batches
       }
 
       const route = routes()
@@ -84,12 +84,10 @@ export function createClient() {
         recent(kinds.post, route),
         recent(kinds.comment, route),
       ])
-      const available = results.flatMap((result) => result.status === 'fulfilled' ? [result.value] : [])
-      if (!available.length) throw new Error('No activity relays completed the request')
-      return {
-        items: visibleItems(),
-        partial: available.length < results.length || available.some(({ partial }) => partial),
-      }
+      const batches = results.flatMap((result) => result.status === 'fulfilled' ? result.value : [])
+      if (!batches.length) throw new Error('Could not load activity')
+      const items = visibleItems()
+      return { items, ...relayStatus(batches, items.length > 0) }
     },
   }
 }

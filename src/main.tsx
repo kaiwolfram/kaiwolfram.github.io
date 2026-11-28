@@ -6,6 +6,7 @@ import { profileLinks } from './config.ts'
 import { appRow, profile, repositoryRow } from './events.ts'
 import type { Row } from './events.ts'
 import type { Cursor } from './pagination.ts'
+import { RelayFailure } from './relays.ts'
 import './style.css'
 
 interface SectionResult {
@@ -27,6 +28,7 @@ function sectionState(load: (cursor: Cursor | undefined, onRows: OnRows) => Prom
     const previous = finalized
     setLoading(true)
     setError(false)
+    setResult((current) => ({ ...current, partial: previous.partial }))
     try {
       const next = await load(previous.cursor, (items, partial = false) => setResult({
         ...previous,
@@ -39,7 +41,8 @@ function sectionState(load: (cursor: Cursor | undefined, onRows: OnRows) => Prom
         partial: previous.partial || next.partial,
       }
       setResult(finalized)
-    } catch {
+    } catch (error) {
+      if (error instanceof RelayFailure) setResult((current) => ({ ...current, partial: true }))
       setError(true)
     } finally {
       setLoading(false)
@@ -151,7 +154,9 @@ function Section(props: {
       <div class="section-status" role="status">
         <Show when={props.state.loading()}><p>{result().cursor ? 'Loading more…' : 'Loading…'}</p></Show>
         <Show when={props.state.error()}><p>Couldn’t load {result().cursor ? 'more items' : props.title.toLowerCase()}.</p></Show>
-        <Show when={result().partial}><p>Some relays were unavailable.</p></Show>
+        <Show when={!props.state.loading() && !result().items.length && result().partial}>
+          <p>Some relays were unavailable.</p>
+        </Show>
       </div>
       <Show when={props.state.error() || result().more}>
         <button class="more" type="button" aria-controls={props.id}
@@ -168,15 +173,17 @@ function App() {
   const client = createClient()
   const [identity, setIdentity] = createSignal(profile())
   const [profileError, setProfileError] = createSignal(false)
-  const [profilePartial, setProfilePartial] = createSignal(false)
+  const [profileRelayNotice, setProfileRelayNotice] = createSignal(false)
 
   async function loadProfile() {
     setProfileError(false)
+    setProfileRelayNotice(false)
     try {
       const result = await client.profile(setIdentity)
       setIdentity(result.identity)
-      setProfilePartial(result.partial)
-    } catch {
+      setProfileRelayNotice(!result.hasEvent && result.partial)
+    } catch (error) {
+      setProfileRelayNotice(error instanceof RelayFailure)
       setProfileError(true)
     }
   }
@@ -195,7 +202,7 @@ function App() {
             <h1>{identity().name}</h1>
           </div>
           <Show when={identity().about}><p class="bio">{identity().about}</p></Show>
-          <Show when={profilePartial()}>
+          <Show when={profileRelayNotice()}>
             <p class="section-status" role="status">Some relays were unavailable.</p>
           </Show>
           <Show when={profileError()}>

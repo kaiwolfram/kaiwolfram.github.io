@@ -17,6 +17,10 @@ export interface RelayRoute {
 
 export type OnEvent = (event: NostrEvent, relay: string) => void
 
+export class RelayFailure extends Error {
+  name = 'RelayFailure'
+}
+
 export function readRelay(relay: string, filter: Filter, timeoutMs = 5_000, onEvent?: OnEvent): Promise<StoredBatch> {
   return new Promise((resolve) => {
     let socket: WebSocket
@@ -107,10 +111,10 @@ export function mergedEvents(batches: StoredBatch[]) {
     events.map((event) => ({ event, relays: [relay] }))))
 }
 
-export function relayStatus(batches: StoredBatch[]) {
+export function relayStatus(batches: StoredBatch[], hasResults: boolean) {
   const failed = batches.filter(({ complete }) => !complete).length
-  if (failed === batches.length && !batches.some(({ events }) => events.length)) {
-    throw new Error('No relays completed the request')
+  if (failed > 0 && failed === batches.length && !hasResults) {
+    throw new RelayFailure('No relays completed the request')
   }
   return { partial: failed > 0 }
 }
