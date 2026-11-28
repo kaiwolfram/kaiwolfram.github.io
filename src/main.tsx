@@ -140,6 +140,9 @@ function Section(props: {
       <h2 id={`${props.id}-title`}>
         <span class={`symbol ${props.symbol}`} aria-hidden="true" />
         {props.title}
+        <Show when={props.state.loading()}>
+          <span class="section-spinner" aria-hidden="true" />
+        </Show>
       </h2>
       <Show when={result().items.length > 0}>
         <ul class="entries">
@@ -152,7 +155,9 @@ function Section(props: {
         <p class="empty">{result().partial ? 'No results from the available relays.' : props.empty}</p>
       </Show>
       <div class="section-status" role="status">
-        <Show when={props.state.loading()}><p>{result().cursor ? 'Loading more…' : 'Loading…'}</p></Show>
+        <Show when={props.state.loading()}>
+          <span class="visually-hidden">{result().cursor ? 'Loading more…' : 'Loading…'}</span>
+        </Show>
         <Show when={props.state.error()}><p>Couldn’t load {result().cursor ? 'more items' : props.title.toLowerCase()}.</p></Show>
         <Show when={!props.state.loading() && !result().items.length && result().partial}>
           <p>Some relays were unavailable.</p>
