@@ -1,7 +1,7 @@
 export const npub = 'npub1tq8sx9kt0uq90qj7py2upgej3vsl4rlehhyyh6gudvylfzud060qtlr7q8'
 
 export const profileLinks = [
-  { label: 'Jumble', url: `https://jumble.social/users/${npub}` },
+  { label: 'Nostr Profile', url: `https://jumble.social/users/${npub}` },
   { label: 'GitWorkshop', url: `https://gitworkshop.dev/${npub}` },
   { label: 'GitHub', url: 'https://github.com/kaiwolfram' },
   { label: 'Zapstore', url: `https://zapstore.dev/profile/${npub}` },

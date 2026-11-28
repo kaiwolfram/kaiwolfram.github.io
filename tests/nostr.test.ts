@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import { setImmediate } from 'node:timers/promises'
 import type { Filter } from 'nostr-tools/filter'
 import { decode } from 'nostr-tools/nip19'
 import { finalizeEvent, generateSecretKey } from 'nostr-tools/pure'
@@ -7,7 +8,8 @@ import type { NostrEvent } from 'nostr-tools/pure'
 import { kinds } from '../src/config.ts'
 import { activityRow, appRow, newestFirst, profile, repositoryRow, writeRelays } from '../src/events.ts'
 import { loadPage } from '../src/pagination.ts'
-import { mergedEvents, readRelay, readStored } from '../src/relays.ts'
+import { mergedEvents, readRelay, readStored, relayStatus } from '../src/relays.ts'
+import type { OnEvent, RelayRoute } from '../src/relays.ts'
 
 const secret = generateSecretKey()
 const appFilter = { kinds: [kinds.app] }
@@ -23,13 +25,14 @@ function app(address: number, timestamp = 100 - address) {
 }
 
 function reader(data: Record<string, NostrEvent[] | null>, requests: Filter[] = []) {
-  return async (filter: Filter, relays = Object.keys(data)) => {
+  return async (filter: Filter, relays = Object.keys(data), onEvent?: OnEvent) => {
     requests.push(filter)
-    return relays.map((relay) => ({
-      relay,
-      events: data[relay]?.filter((event) => event.created_at <= (filter.until ?? Infinity))
-        .toSorted(newestFirst).slice(0, filter.limit) ?? null,
-    }))
+    return relays.map((relay) => {
+      const events = data[relay]?.filter((event) => event.created_at <= (filter.until ?? Infinity))
+        .toSorted(newestFirst).slice(0, filter.limit) ?? []
+      events.forEach((event) => onEvent?.(event, relay))
+      return { relay, events, complete: Boolean(data[relay]) }
+    })
   }
 }
 
@@ -42,14 +45,18 @@ test('five or ten rows hide Show more unless a sixth or eleventh distinct event 
   ] as const) {
     const requests: Filter[] = []
     const read = reader({ [relayA]: Array.from({ length: count }, (_, index) => app(index)) }, requests)
-    const first = await loadPage(read, appFilter)
+    const firstProgress: number[] = []
+    const first = await loadPage(read, appFilter, undefined, (items) => firstProgress.push(items.length))
     assert.equal(first.items.length, firstCount)
+    assert.equal(Math.max(...firstProgress), firstCount)
     assert.equal(first.more, firstMore)
     assert.deepEqual(requests.map(({ limit }) => limit), [6])
     if (first.more) {
       assert(first.cursor)
-      const second = await loadPage(read, appFilter, first.cursor)
+      const secondProgress: number[] = []
+      const second = await loadPage(read, appFilter, first.cursor, (items) => secondProgress.push(items.length))
       assert.equal(second.items.length, secondCount)
+      assert.equal(Math.max(...secondProgress), secondCount)
       assert.equal(second.more, secondMore)
       assert.deepEqual(requests.map(({ limit }) => limit), [6, 11])
     }
@@ -93,9 +100,15 @@ test('uses surviving relays and leaves the cursor reusable after a failed page',
   const cursor = page.cursor
   const before = [...cursor.addresses]
   await assert.rejects(loadPage(reader({ [relayA]: null }), appFilter, cursor), /No relays/)
-  const failExpansion = (filter: Filter, relays?: string[]) =>
-    relays ? reader({ [relayA]: null })(filter, relays) : read(filter)
-  await assert.rejects(loadPage(failExpansion, appFilter, cursor), /window could not be completed/)
+  const failExpansion = async (filter: Filter, relays: string[] | undefined, onEvent: OnEvent) => {
+    const batches = await read(filter, relays, onEvent)
+    return relays ? batches.map((batch) => ({ ...batch, complete: false })) : batches
+  }
+  const progress: Array<{ ids: string[]; partial: boolean }> = []
+  await assert.rejects(loadPage(failExpansion, appFilter, cursor, (items, partial) => {
+    progress.push({ ids: items.map(({ event }) => event.id), partial })
+  }), /window could not be completed/)
+  assert.deepEqual(progress.at(-1), { ids: events.slice(5, 15).map(({ id }) => id), partial: true })
   assert.deepEqual([...cursor.addresses], before)
   const retry = await loadPage(read, appFilter, cursor)
   assert.deepEqual(retry.items.map(({ event }) => event.id), events.slice(5, 15).map(({ id }) => id))
@@ -105,13 +118,17 @@ test('selects the newest event, merges hints, and reads only profile tags', () =
   const older = signed(kinds.profile, 1, [['name', 'Older name'], ['about', 'Old bio']])
   const content = '{"name":"Name in JSON","about":"Bio in JSON","picture":"https://example.org/ignored.png"}'
   const latest = signed(kinds.profile, 2, [['name', 'Tag Name'], ['about', '   ']], content)
-  const events = mergedEvents([{ relay: relayA, events: [older, latest] }, { relay: relayB, events: [latest] }])
+  const events = mergedEvents([
+    { relay: relayA, events: [older, latest], complete: true },
+    { relay: relayB, events: [latest], complete: true },
+  ])
   assert.deepEqual(events[0]?.relays, [relayA, relayB])
   assert.deepEqual(profile(events[0]?.event), { name: 'Tag Name', about: undefined, picture: undefined })
   assert.equal(latest.content, content)
-  assert.equal(profile(signed(kinds.profile, 3, [], content)).name, 'Kai Wolfram')
+  assert.equal(profile().name, 'kaiwolfram')
+  assert.equal(profile(signed(kinds.profile, 3, [], content)).name, 'kaiwolfram')
   assert.deepEqual(profile(signed(kinds.profile, 3, [['picture', 'https://example.org/photo.png']])),
-    { name: 'Kai Wolfram', about: undefined, picture: 'https://example.org/photo.png' })
+    { name: 'kaiwolfram', about: undefined, picture: 'https://example.org/photo.png' })
 })
 
 test('uses write and unmarked relay tags and builds external deep links with hints', () => {
@@ -189,13 +206,89 @@ test('the WebSocket reader accepts only matching, verified events and closes eac
   globalThis.WebSocket = Socket as unknown as typeof WebSocket
   try {
     const filter = { ...appFilter, authors: [valid.pubkey] }
-    const batch = await readStored({ relays: [relayA], fallback: [relayB] }, filter)
-    assert.deepEqual(batch[0]?.events?.map(({ id }) => id), [valid.id])
+    const delivered: string[] = []
+    const batch = await readStored({ relays: [relayA], fallback: [relayB] }, filter, ({ id }) => delivered.push(id))
+    assert.deepEqual(batch[0]?.events.map(({ id }) => id), [valid.id])
+    assert.deepEqual(delivered, [valid.id])
     assert.deepEqual(connections, [relayA])
     assert.deepEqual(requests.map(([type]) => type), ['REQ', 'CLOSE'])
     const fallback = await readStored({ relays: ['wss://empty.example'], fallback: [relayB] }, filter)
-    assert.deepEqual(fallback.map(({ events }) => events?.length), [0, 1])
-    assert.equal((await readRelay('wss://slow.example', filter, 5)).events, null)
+    assert.deepEqual(fallback.map(({ events }) => events.length), [0, 1])
+    const timeout = await readRelay('wss://slow.example', filter, 5)
+    assert.deepEqual(timeout, { relay: 'wss://slow.example', complete: false, events: [] })
+    assert.throws(() => relayStatus([timeout]), /No relays/)
+  } finally {
+    globalThis.WebSocket = original
+  }
+})
+
+test('publishes verified rows before EOSE, starts known relays early, and retains rows after timeout', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const connections: Socket[] = []
+  class Socket {
+    static OPEN = 1
+    readyState = 1
+    onmessage?: (event: { data: string }) => void
+    messages: string[] = []
+    relay: string
+    constructor(relay: string) {
+      this.relay = relay
+      connections.push(this)
+    }
+    send(message: string) { this.messages.push(JSON.parse(message)[0]) }
+    close() { this.readyState = 3 }
+    emit(type: string, event?: unknown) {
+      this.onmessage?.({ data: JSON.stringify([type, 'stored', event]) })
+    }
+  }
+
+  const original = globalThis.WebSocket
+  globalThis.WebSocket = Socket as unknown as typeof WebSocket
+  try {
+    let finishDiscovery!: (route: RelayRoute) => void
+    const route = new Promise<RelayRoute>((resolve) => { finishDiscovery = resolve })
+    const snapshots: Array<{ ids: string[]; relays: string[][]; partial: boolean }> = []
+    const request = loadPage((filter, relays, onEvent) => {
+      assert.equal(relays, undefined)
+      return readStored(route, filter, onEvent, [relayA])
+    }, { ...appFilter, authors: [app(0).pubkey] }, undefined, (items, partial) => {
+      snapshots.push({ ids: items.map(({ event }) => event.id), relays: items.map(({ relays }) => relays), partial })
+    })
+    assert.deepEqual(connections.map(({ relay }) => relay), [relayA])
+    const [fast] = connections
+    assert(fast)
+    const older = app(2)
+    fast.emit('EVENT', { ...older, sig: '00'.repeat(64) })
+    assert.equal(snapshots.length, 0)
+    fast.emit('EVENT', older)
+    assert.deepEqual(snapshots.at(-1)?.ids, [older.id])
+    fast.emit('EVENT', older)
+    assert.equal(snapshots.length, 1)
+
+    const fallback = 'wss://fallback.example'
+    finishDiscovery({ relays: [relayA, relayB], fallback: [relayA, fallback] })
+    await setImmediate()
+    assert.deepEqual(connections.map(({ relay }) => relay), [relayA, relayB])
+    const slow = connections[1]
+    assert(slow)
+    const newer = app(1)
+    slow.emit('EVENT', older)
+    slow.emit('EVENT', newer)
+    assert.deepEqual(snapshots.at(-1), {
+      ids: [newer.id, older.id], relays: [[relayB], [relayA, relayB]], partial: false,
+    })
+
+    t.mock.timers.tick(5_000)
+    await setImmediate()
+    const backup = connections[2]
+    assert.equal(backup?.relay, fallback)
+    backup.emit('CLOSED')
+    const page = await request
+    assert.deepEqual(page.items.map(({ event }) => event.id), [newer.id, older.id])
+    assert.deepEqual(page.items[1]?.relays, [relayA, relayB])
+    assert.equal(page.partial, true)
+    assert.deepEqual(fast.messages, ['CLOSE'])
+    assert.deepEqual(slow.messages, ['CLOSE'])
   } finally {
     globalThis.WebSocket = original
   }

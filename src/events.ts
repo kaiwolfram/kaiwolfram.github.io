@@ -75,7 +75,7 @@ export function writeRelays(event?: NostrEvent) {
 
 export function profile(event?: NostrEvent) {
   return {
-    name: (event && tag(event, 'name')) || 'Kai Wolfram',
+    name: (event && tag(event, 'name')) || 'kaiwolfram',
     about: event && tag(event, 'about'),
     picture: event && safeUrl(tag(event, 'picture'), ['https:'])?.href,
   }

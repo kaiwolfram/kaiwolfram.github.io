@@ -1,9 +1,10 @@
 import { decode } from 'nostr-tools/nip19'
 import type { Filter } from 'nostr-tools/filter'
 import { kinds, npub } from './config.ts'
-import { activityRow, distinctEvents, profile, writeRelays } from './events.ts'
+import { activityRow, distinctEvents, newestFirst, profile, writeRelays } from './events.ts'
+import type { RelayEvent, Row } from './events.ts'
 import { loadPage } from './pagination.ts'
-import type { Cursor } from './pagination.ts'
+import type { Cursor, PageProgress } from './pagination.ts'
 import { mergedEvents, readStored, relayStatus } from './relays.ts'
 import type { RelayRoute } from './relays.ts'
 
@@ -28,50 +29,65 @@ export function createClient() {
   // A single discovery serves each independent section.
   let authorRoute = discoverRelays()
   let refreshAfter = 0
-  async function routes(git = false): Promise<RelayRoute> {
+  function routes(): Promise<RelayRoute> {
     if (Date.now() >= refreshAfter) {
       if (refreshAfter) authorRoute = discoverRelays()
       refreshAfter = Date.now() + 60_000
     }
-    const route = await authorRoute
-    return git ? { ...route, relays: [...new Set([...route.relays, gitIndex])] } : route
+    return authorRoute
   }
 
-  function page(kind: number, route: RelayRoute, cursor?: Cursor) {
-    return loadPage(
-      (query, relays) => readStored(relays ? { relays } : route, query),
-      filter(kind),
-      cursor,
-    )
-  }
-
-  async function recent(kind: number, route: RelayRoute) {
-    const batches = await readStored(route, filter(kind, 6))
-    return { ...relayStatus(batches), events: mergedEvents(batches).slice(0, 6) }
+  function page(
+    kind: number, route: RelayRoute | Promise<RelayRoute>, cursor?: Cursor, onProgress?: PageProgress,
+    initialRelays?: string[],
+  ) {
+    return loadPage((query, relays, onEvent) => relays
+      ? readStored({ relays }, query, onEvent)
+      : readStored(route, query, onEvent, initialRelays), filter(kind), cursor, onProgress)
   }
 
   return {
-    async profile() {
-      const batches = await readStored(await routes(), filter(kinds.profile, 1))
-      relayStatus(batches)
-      return profile(mergedEvents(batches)[0]?.event)
+    async profile(onProfile?: (identity: ReturnType<typeof profile>) => void) {
+      let latest: RelayEvent['event'] | undefined
+      const batches = await readStored(routes(), filter(kinds.profile, 1), (event) => {
+        if (!latest || newestFirst(event, latest) < 0) {
+          latest = event
+          onProfile?.(profile(latest))
+        }
+      })
+      return { identity: profile(latest), ...relayStatus(batches) }
     },
-    apps: (cursor?: Cursor) => page(kinds.app, zapstore, cursor),
-    repositories: async (cursor?: Cursor) => page(kinds.repository, await routes(true), cursor),
-    async activity() {
+    apps: (cursor?: Cursor, onProgress?: PageProgress) => page(kinds.app, zapstore, cursor, onProgress),
+    repositories: (cursor?: Cursor, onProgress?: PageProgress) =>
+      page(kinds.repository, routes(), cursor, onProgress, [gitIndex]),
+    async activity(onItems?: (items: Row[]) => void) {
+      const groups = new Map<number, RelayEvent[]>()
+      function visibleItems() {
+        return distinctEvents([...groups.values()].flat()).flatMap((event) => activityRow(event) || []).slice(0, 5)
+      }
+
+      async function recent(kind: number, route: RelayRoute | Promise<RelayRoute>, initialRelays?: string[]) {
+        const batches = await readStored(route, filter(kind, 6), (event, relay) => {
+          const previous = groups.get(kind) ?? []
+          groups.set(kind, distinctEvents([...previous, { event, relays: [relay] }]).slice(0, 6))
+          onItems?.(visibleItems())
+        }, initialRelays)
+        const status = relayStatus(batches)
+        groups.set(kind, mergedEvents(batches).slice(0, 6))
+        return status
+      }
+
+      const route = routes()
       const results = await Promise.allSettled([
         recent(kinds.release, zapstore),
-        routes(true).then((route) => recent(kinds.issue, route)),
-        routes().then((route) => recent(kinds.post, route)),
-        routes().then((route) => recent(kinds.comment, route)),
+        recent(kinds.issue, route, [gitIndex]),
+        recent(kinds.post, route),
+        recent(kinds.comment, route),
       ])
       const available = results.flatMap((result) => result.status === 'fulfilled' ? [result.value] : [])
       if (!available.length) throw new Error('No activity relays completed the request')
-      const items = distinctEvents(available.flatMap(({ events }) => events))
-        .flatMap((event) => activityRow(event) || [])
-        .slice(0, 5)
       return {
-        items,
+        items: visibleItems(),
         partial: available.length < results.length || available.some(({ partial }) => partial),
       }
     },

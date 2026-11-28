@@ -15,21 +15,30 @@ interface SectionResult {
   cursor?: Cursor
 }
 
-function sectionState(load: (cursor?: Cursor) => Promise<SectionResult>) {
-  const [result, setResult] = createSignal<SectionResult>({ items: [], partial: false })
+type OnRows = (items: Row[], partial?: boolean) => void
+
+function sectionState(load: (cursor: Cursor | undefined, onRows: OnRows) => Promise<SectionResult>) {
+  let finalized: SectionResult = { items: [], partial: false }
+  const [result, setResult] = createSignal(finalized)
   const [loading, setLoading] = createSignal(true)
   const [error, setError] = createSignal(false)
 
-  async function request(cursor?: Cursor) {
+  async function request() {
+    const previous = finalized
     setLoading(true)
     setError(false)
     try {
-      const next = await load(cursor)
-      setResult((previous) => cursor ? {
+      const next = await load(previous.cursor, (items, partial = false) => setResult({
+        ...previous,
+        items: [...previous.items, ...items],
+        partial: previous.partial || partial,
+      }))
+      finalized = {
         ...next,
         items: [...previous.items, ...next.items],
         partial: previous.partial || next.partial,
-      } : next)
+      }
+      setResult(finalized)
     } catch {
       setError(true)
     } finally {
@@ -39,10 +48,17 @@ function sectionState(load: (cursor?: Cursor) => Promise<SectionResult>) {
 
   void request()
   function more() {
-    if (!loading()) void request(result().cursor)
+    if (!loading()) void request()
   }
 
   return { result, error, loading, more }
+}
+
+function paginatedSection(load: ReturnType<typeof createClient>['apps'], toRow: typeof appRow) {
+  return sectionState(async (cursor, onRows) => {
+    const page = await load(cursor, (items, partial) => onRows(items.map(toRow), partial))
+    return { ...page, items: page.items.map(toRow) }
+  })
 }
 
 function ExternalLink(props: { url: string; label: string; children?: JSX.Element; class: string }) {
@@ -88,7 +104,7 @@ function Entry(props: { item: Row; id: string }) {
         <ImageMark class="app-mark" src={props.item.icon} initials={initials(props.item.title)} />
       </Show>
       <Show when={props.id === 'repositories'}>
-        <span class="repo-mark" aria-hidden="true"><span class="symbol code" /></span>
+        <span class="repo-mark" aria-hidden="true">⟨/⟩</span>
       </Show>
       <div class="entry-text">
         <Show when={props.item.meta}>
@@ -122,22 +138,20 @@ function Section(props: {
         <span class={`symbol ${props.symbol}`} aria-hidden="true" />
         {props.title}
       </h2>
-      <div aria-busy={props.state.loading() ? 'true' : 'false'}>
-        <Show when={result().items.length > 0}>
-          <ul class="entries">
-            <For each={result().items}>
-              {(item) => <Entry item={item} id={props.id} />}
-            </For>
-          </ul>
-        </Show>
-        <Show when={!result().items.length && !props.state.loading() && !props.state.error()}>
-          <p class="empty">{result().partial ? 'No results from the available relays.' : props.empty}</p>
-        </Show>
-      </div>
+      <Show when={result().items.length > 0}>
+        <ul class="entries">
+          <For each={result().items} keyed={(item) => item.key}>
+            {(item) => <Entry item={item()} id={props.id} />}
+          </For>
+        </ul>
+      </Show>
+      <Show when={!result().items.length && !props.state.loading() && !props.state.error()}>
+        <p class="empty">{result().partial ? 'No results from the available relays.' : props.empty}</p>
+      </Show>
       <div class="section-status" role="status">
-        <Show when={props.state.loading()}><p>{result().items.length ? 'Loading more…' : 'Loading…'}</p></Show>
-        <Show when={props.state.error()}><p>Couldn’t load {result().items.length ? 'more items' : props.title.toLowerCase()}.</p></Show>
-        <Show when={result().partial && !props.state.error()}><p>Some relays were unavailable.</p></Show>
+        <Show when={props.state.loading()}><p>{result().cursor ? 'Loading more…' : 'Loading…'}</p></Show>
+        <Show when={props.state.error()}><p>Couldn’t load {result().cursor ? 'more items' : props.title.toLowerCase()}.</p></Show>
+        <Show when={result().partial}><p>Some relays were unavailable.</p></Show>
       </div>
       <Show when={props.state.error() || result().more}>
         <button class="more" type="button" aria-controls={props.id}
@@ -154,42 +168,36 @@ function App() {
   const client = createClient()
   const [identity, setIdentity] = createSignal(profile())
   const [profileError, setProfileError] = createSignal(false)
+  const [profilePartial, setProfilePartial] = createSignal(false)
 
   async function loadProfile() {
     setProfileError(false)
     try {
-      setIdentity(await client.profile())
+      const result = await client.profile(setIdentity)
+      setIdentity(result.identity)
+      setProfilePartial(result.partial)
     } catch {
       setProfileError(true)
     }
   }
 
   void loadProfile()
-  const apps = sectionState(async (cursor) => {
-    const page = await client.apps(cursor)
-    return { ...page, items: page.items.map(appRow) }
-  })
-  const repositories = sectionState(async (cursor) => {
-    const page = await client.repositories(cursor)
-    return { ...page, items: page.items.map(repositoryRow) }
-  })
-  const activity = sectionState(() => client.activity())
+  const apps = paginatedSection(client.apps, appRow)
+  const repositories = paginatedSection(client.repositories, repositoryRow)
+  const activity = sectionState((_, onRows) => client.activity(onRows))
 
   return (
-    <div class="page" id="top">
-      <nav class="site-nav" aria-label="Sections">
-        <a class="home" href="#top">kaiwolfram.com</a>
-        <div class="nav-links">
-          <a href="#apps">Apps</a>
-          <a href="#repositories">Repositories</a>
-          <a href="#activity">Activity</a>
-        </div>
-      </nav>
+    <div class="page">
       <main>
         <header class="profile">
-          <ImageMark class="avatar" src={identity().picture} initials={initials(identity().name)} />
-          <h1>{identity().name}</h1>
+          <div class="profile-heading">
+            <ImageMark class="avatar" src={identity().picture} initials={initials(identity().name)} />
+            <h1>{identity().name}</h1>
+          </div>
           <Show when={identity().about}><p class="bio">{identity().about}</p></Show>
+          <Show when={profilePartial()}>
+            <p class="section-status" role="status">Some relays were unavailable.</p>
+          </Show>
           <Show when={profileError()}>
             <p class="section-status" role="status">Couldn’t load the Nostr profile.</p>
             <button class="more" type="button" onClick={loadProfile}>Retry profile</button>
@@ -203,7 +211,7 @@ function App() {
         <nav aria-label="Profiles" class="profile-links">
           <For each={profileLinks}>
             {(link) => (
-              <ExternalLink class="profile-link" url={link.url} label={`Open ${link.label} profile`}>
+              <ExternalLink class="profile-link" url={link.url} label={link.label}>
                 {link.label}
               </ExternalLink>
             )}

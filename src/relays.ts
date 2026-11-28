@@ -6,7 +6,8 @@ import { distinctEvents } from './events.ts'
 
 export interface StoredBatch {
   relay: string
-  events: NostrEvent[] | null
+  events: NostrEvent[]
+  complete: boolean
 }
 
 export interface RelayRoute {
@@ -14,13 +15,15 @@ export interface RelayRoute {
   fallback?: string[]
 }
 
-export function readRelay(relay: string, filter: Filter, timeoutMs = 5_000): Promise<StoredBatch> {
+export type OnEvent = (event: NostrEvent, relay: string) => void
+
+export function readRelay(relay: string, filter: Filter, timeoutMs = 5_000, onEvent?: OnEvent): Promise<StoredBatch> {
   return new Promise((resolve) => {
     let socket: WebSocket
     try {
       socket = new WebSocket(relay)
     } catch {
-      resolve({ relay, events: null })
+      resolve({ relay, events: [], complete: false })
       return
     }
 
@@ -35,13 +38,14 @@ export function readRelay(relay: string, filter: Filter, timeoutMs = 5_000): Pro
         socket.send(JSON.stringify(['CLOSE', subscription]))
       }
       socket.close()
-      resolve({ relay, events: complete ? [...events.values()] : null })
+      resolve({ relay, events: [...events.values()], complete })
     }
 
     socket.onopen = () => socket.send(JSON.stringify(['REQ', subscription, filter]))
     socket.onerror = socket.onclose = () => finish(false)
     socket.onmessage = ({ data }) => {
       if (typeof data !== 'string') return
+      let verified: NostrEvent | undefined
       try {
         const message: unknown = JSON.parse(data)
         if (!Array.isArray(message) || message[1] !== subscription) return
@@ -52,11 +56,15 @@ export function readRelay(relay: string, filter: Filter, timeoutMs = 5_000): Pro
         }
         if (type === 'EVENT' && hasSignedFields(event) && validateEvent(event) &&
           Number.isSafeInteger(event.created_at) && event.created_at >= 0 &&
-          matchFilter(filter, event) && verifyEvent(event)) {
-          events.set(event.id, event)
+          !events.has(event.id) && matchFilter(filter, event) && verifyEvent(event)) {
+          verified = event
         }
       } catch {
         // Ignore malformed relay messages while the subscription is open.
+      }
+      if (verified) {
+        events.set(verified.id, verified)
+        onEvent?.(verified, relay)
       }
     }
   })
@@ -70,22 +78,39 @@ function hasSignedFields(event: unknown): event is Pick<NostrEvent, 'id' | 'sig'
       Array.isArray(entry) && entry.every((value: unknown) => typeof value === 'string'))
 }
 
-export async function readStored({ relays, fallback = [] }: RelayRoute, filter: Filter) {
-  const batches = await Promise.all(relays.map((relay) => readRelay(relay, filter)))
-  if (!batches.some(({ events }) => events?.length)) {
-    const remaining = fallback.filter((relay) => !relays.includes(relay))
-    batches.push(...await Promise.all(remaining.map((relay) => readRelay(relay, filter))))
+export async function readStored(
+  route: RelayRoute | Promise<RelayRoute>, filter: Filter, onEvent?: OnEvent, initialRelays: string[] = [],
+) {
+  const requests = new Map<string, Promise<StoredBatch>>()
+  function start(relay: string) {
+    let request = requests.get(relay)
+    if (!request) {
+      request = readRelay(relay, filter, undefined, onEvent)
+      requests.set(relay, request)
+    }
+    return request
+  }
+
+  initialRelays.forEach(start)
+  const { relays, fallback = [] } = route instanceof Promise ? await route : route
+  const batches = await Promise.all([...new Set([...relays, ...initialRelays])].map(start))
+  // Keep the fallback trigger tied to completed batches, even when a failed relay sent events.
+  if (!batches.some(({ complete, events }) => complete && events.length)) {
+    const remaining = fallback.filter((relay) => !requests.has(relay))
+    batches.push(...await Promise.all([...new Set(remaining)].map(start)))
   }
   return batches
 }
 
 export function mergedEvents(batches: StoredBatch[]) {
   return distinctEvents(batches.flatMap(({ relay, events }) =>
-    (events || []).map((event) => ({ event, relays: [relay] }))))
+    events.map((event) => ({ event, relays: [relay] }))))
 }
 
 export function relayStatus(batches: StoredBatch[]) {
-  const failed = batches.filter(({ events }) => events === null).length
-  if (failed === batches.length) throw new Error('No relays completed the request')
+  const failed = batches.filter(({ complete }) => !complete).length
+  if (failed === batches.length && !batches.some(({ events }) => events.length)) {
+    throw new Error('No relays completed the request')
+  }
   return { partial: failed > 0 }
 }
